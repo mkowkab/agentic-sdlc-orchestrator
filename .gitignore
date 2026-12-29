@@ -1,0 +1,19 @@
+# Maven / Java build output
+target/
+*.class
+*.jar
+*.war
+*.ear
+*.log
+
+# IntelliJ IDEA / macOS
+.idea/
+*.iml
+*.iws
+*.ipr
+.DS_Store
+
+# Runtime data & local overrides
+data/
+.env
+*.local
