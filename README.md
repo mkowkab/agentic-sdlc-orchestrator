@@ -28,6 +28,30 @@ A containerized, DAG-driven SDLC orchestration engine built with **Java 26**, **
 - **Orchestration:** Surfaces human-in-the-loop approval gates; when paired with `--reject-gates`, records `HUMAN_GATE_REJECTED`, increments `policyViolationsBlocked`, and transitions safely to `SAFE_STOPPED` without executing downstream nodes.
 - **Validation:** Confirms blocked transitions never advance past failed gates and that `audit-trail.jsonl` captures the rejection rationale and terminal safe-stop event.
 
+## API & Schema Definitions
+
+### URL Shortener Operations (`com.orchestrator.shortener.UrlShortenerService`)
+- **`shorten(longUrl, customAlias, expiresAt)`** (`POST /api/v1/links` conceptual contract): Validates `http`/`https` scheme and non-blocked host, returns an existing active short link for identical unaliased URLs when available, or generates a Base62 code / validates a custom alias (`[A-Za-z0-9_-]{3,32}`).
+- **`resolveRedirect(code, visitorId, referrer)`** (`GET /{code}` conceptual contract): Enforces sliding-window per-client rate limiting, verifies the short code exists and is not expired, records click/visitor/referrer/daily analytics, and returns the target `longUrl`.
+- **`getMetadata(code)`** (`GET /api/v1/links/{code}` conceptual contract): Returns the `ShortLinkRecord` metadata (`code`, `longUrl`, `createdAt`, `expiresAt`).
+- **`delete(code)`** (`DELETE /api/v1/links/{code}` conceptual contract): Removes a short link by code and clears its normalized URL mapping if present.
+- **`analytics(code)`** (`GET /api/v1/links/{code}/analytics` conceptual contract): Returns an immutable `AnalyticsSnapshot` for the requested short code.
+- **`executeWithRetry(operationName, maxRetries, action, fallback)`**: Retries transient `RuntimeException` failures up to `maxRetries` times and invokes `fallback` if provided when retries are exhausted.
+
+### Core Schemas
+- **`ShortLinkRecord`**:
+    - `code` (`String`): Short code or custom alias.
+    - `longUrl` (`String`): Validated normalized destination URL.
+    - `createdAt` (`Instant`): Creation timestamp (UTC).
+    - `expiresAt` (`Instant`, nullable): Optional expiration timestamp (UTC).
+- **`AnalyticsSnapshot`**:
+    - `code` (`String`): Short code queried.
+    - `totalClicks` (`long`): Total redirect count.
+    - `uniqueVisitors` (`long`): Distinct non-blank visitor IDs recorded.
+    - `clicksByReferrer` (`Map<String, Integer>`): Click count per referrer (or `"direct"` when absent/blank).
+    - `clicksByDate` (`Map<LocalDate, Integer>`): Click count per UTC calendar date.
+
+
 ## Final Engineering Summary
 
 ### Plan & Rationale
