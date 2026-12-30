@@ -1,0 +1,11 @@
+services:
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sdlc-url-shortener-orchestrator:java26
+    environment:
+      SCENARIO: ${SCENARIO:-GREENFIELD}
+      RUNNER_ARGS: ${RUNNER_ARGS:-}
+    volumes:
+      - ./data/runs:/app/data/runs
