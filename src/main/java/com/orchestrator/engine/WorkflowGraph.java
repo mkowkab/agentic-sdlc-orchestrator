@@ -1,5 +1,7 @@
 package com.orchestrator.engine;
 
+import com.fasterxml.jackson.annotation.JsonAutoDetect;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.orchestrator.domain.ScenarioType;
 import com.orchestrator.domain.WorkflowNode;
 
@@ -19,12 +21,17 @@ import java.util.Set;
 /**
  * Validated Directed Acyclic Graph (DAG) of {@link WorkflowNode} definitions for a scenario.
  */
+@JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.ANY, getterVisibility = JsonAutoDetect.Visibility.NONE)
 public final class WorkflowGraph {
 
     private final String workflowId;
     private final ScenarioType scenarioType;
     private final Map<String, WorkflowNode> nodesById;
+
+    @JsonIgnore
     private final Map<String, List<String>> dependentsByNodeId;
+
+    @JsonIgnore
     private final List<String> topologicalOrder;
 
     public WorkflowGraph(String workflowId, ScenarioType scenarioType, List<WorkflowNode> nodes) {
