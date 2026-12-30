@@ -4,30 +4,55 @@ import com.orchestrator.domain.NodeExecutionState;
 import com.orchestrator.domain.ScenarioType;
 import com.orchestrator.domain.WorkflowNode;
 import com.orchestrator.engine.WorkflowRun;
+import com.orchestrator.shortener.UrlShortenerService;
 
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Deterministic SDLC step simulator for the URL Shortener reference domain,
- * supporting simulated transient retries and targeted fault injection.
+ * SDLC step executor for the URL Shortener reference domain,
+ * supporting simulated transient retries, fault injection, and live
+ * UrlShortenerService execution per workflow run.
  */
 public final class SimulatedSdlcExecutor implements NodeExecutor {
 
+    private static final String SAMPLE_LONG_URL = "https://example.com/docs/agentic-sdlc";
+
     private final Set<String> failOnceOnFirstAttemptNodes;
     private final Set<String> alwaysFailNodes;
+    private final UrlShortenerService sharedShortener;
+    private final Map<String, UrlShortenerService> runShorteners = new ConcurrentHashMap<>();
+    private final Map<String, String> createdCodesByRun = new ConcurrentHashMap<>();
 
     public SimulatedSdlcExecutor() {
-        this(Set.of(), Set.of());
+        this(Set.of(), Set.of(), null);
     }
 
     public SimulatedSdlcExecutor(Set<String> failOnceOnFirstAttemptNodes, Set<String> alwaysFailNodes) {
+        this(failOnceOnFirstAttemptNodes, alwaysFailNodes, null);
+    }
+
+    public SimulatedSdlcExecutor(
+            Set<String> failOnceOnFirstAttemptNodes,
+            Set<String> alwaysFailNodes,
+            UrlShortenerService sharedShortener
+    ) {
         this.failOnceOnFirstAttemptNodes = failOnceOnFirstAttemptNodes == null
                 ? Set.of() : Set.copyOf(failOnceOnFirstAttemptNodes);
         this.alwaysFailNodes = alwaysFailNodes == null
                 ? Set.of() : Set.copyOf(alwaysFailNodes);
+        this.sharedShortener = sharedShortener;
+    }
+
+    private UrlShortenerService shortenerFor(String runId) {
+        if (sharedShortener != null) {
+            return sharedShortener;
+        }
+        return runShorteners.computeIfAbsent(runId, ignored -> new UrlShortenerService());
     }
 
     @Override
@@ -56,6 +81,8 @@ public final class SimulatedSdlcExecutor implements NodeExecutor {
         artifacts.put("nodeType", node.type().name());
         artifacts.put("attempt", String.valueOf(currentAttemptNumber));
 
+        UrlShortenerService shortener = shortenerFor(run.runId());
+
         switch (node.type()) {
             case SPECIFICATION -> {
                 artifacts.put("specDoc", "docs/shortener-" + scenario.name().toLowerCase() + "-spec.md");
@@ -68,15 +95,35 @@ public final class SimulatedSdlcExecutor implements NodeExecutor {
             case CODE_GENERATION -> {
                 artifacts.put("serviceModule", "url-shortener-core");
                 artifacts.put("endpoints", "POST /api/v1/links, GET /{code}");
+                var link = shortener.shorten(SAMPLE_LONG_URL, null, Instant.now().plusSeconds(3600));
+                createdCodesByRun.put(run.runId(), link.code());
+                artifacts.put("sampleShortCode", link.code());
+                artifacts.put("sampleTargetUrl", link.longUrl());
             }
             case TEST_VERIFICATION -> {
                 artifacts.put("testReport", "target/surefire-reports/shortener-suite.xml");
                 artifacts.put("collisionRate", "0.0");
+                String code = createdCodesByRun.computeIfAbsent(
+                        run.runId(),
+                        id -> shortener.shorten(SAMPLE_LONG_URL, null, null).code()
+                );
+                String resolved = shortener.resolveRedirect(code, "visitor-1", "https://example.org");
+                var stats = shortener.analytics(code);
+                artifacts.put("verifiedCode", code);
+                artifacts.put("resolvedUrl", resolved);
+                artifacts.put("totalClicks", String.valueOf(stats.totalClicks()));
             }
             case SECURITY_POLICY_CHECK -> {
                 artifacts.put("policyScan", "PASSED");
                 artifacts.put("openRedirectGuard", "ENABLED");
                 artifacts.put("rateLimitRule", "100-req-per-min");
+                boolean blockedUnsafeScheme = false;
+                try {
+                    shortener.shorten("javascript:alert(1)", null, null);
+                } catch (IllegalArgumentException expected) {
+                    blockedUnsafeScheme = true;
+                }
+                artifacts.put("blockedUnsafeScheme", String.valueOf(blockedUnsafeScheme));
             }
             case DEPLOYMENT -> {
                 artifacts.put("deploymentTarget", scenario == ScenarioType.BROWNFIELD ? "canary-10pct" : "staging-cluster");

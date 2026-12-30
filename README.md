@@ -88,4 +88,41 @@ mvn test
 mvn -B test
 mvn -B clean test
 ```
+## How to Run End-to-End
+
+### 1. Build & Run Tests
+```bash
+mvn -B clean test
+```
+
+### 2. Run Orchestration Scenarios (`OrchestratorRunner`)
+Each run executes the DAG workflow, invokes live `UrlShortenerService` operations during `CODE_GENERATION`, `TEST_VERIFICATION`, and `SECURITY_POLICY_CHECK`, and persists `run-state.json` and `audit-trail.jsonl` under `data/runs/<runId>/`.
+```bash
+# Greenfield happy path
+java -cp "$(mvn -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout):target/classes" \
+  com.orchestrator.app.OrchestratorRunner --scenario GREENFIELD --data-dir data/runs
+
+# Brownfield scenario
+java -cp "$(mvn -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout):target/classes" \
+  com.orchestrator.app.OrchestratorRunner --scenario BROWNFIELD --data-dir data/runs
+
+# Ambiguous scenario with rejected gates (triggers SAFE_STOPPED)
+java -cp "$(mvn -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout):target/classes" \
+  com.orchestrator.app.OrchestratorRunner --scenario AMBIGUOUS --reject-gates --data-dir data/runs
+
+# Failure injection example (triggers bounded retries and rollback)
+java -cp "$(mvn -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout):target/classes" \
+  com.orchestrator.app.OrchestratorRunner --scenario GREENFIELD --fail-node test-shortener --data-dir data/runs
+```
+
+### 3. Inspect Generated Artifacts
+```bash
+ls -la data/runs/
+cat data/runs/<runId>/run-state.json
+cat data/runs/<runId>/audit-trail.jsonl
+```
+
+In `run-state.json`, check the reliability metrics (`successRate`, `totalRetries`, `totalRollbacks`, `mttrMillis`, `endToEndLatencyMillis`, `policyViolationsBlocked`) and the `UrlShortenerService` outputs recorded in node artifacts (`sampleShortCode`, `resolvedUrl`, `totalClicks`, `blockedUnsafeScheme`).
+
+
 
