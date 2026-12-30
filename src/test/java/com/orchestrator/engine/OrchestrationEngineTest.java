@@ -124,6 +124,91 @@ class OrchestrationEngineTest {
         }
     }
 
+    @Test
+    void replanFromUpstreamChangeInvalidatesDownstreamAndRefreshesReady() {
+        ScenarioGraphFactory factory = new ScenarioGraphFactory();
+        WorkflowGraph graph = factory.build(ScenarioType.GREENFIELD, "wf-replan");
+        OrchestrationEngine engine = new OrchestrationEngine();
+        Instant t0 = Instant.parse("2026-12-30T00:00:00Z");
+
+        WorkflowRun run = engine.start(WorkflowRun.create("run-replan", graph, t0), t0);
+        run = engine.beginNode(run, "spec-shortener", t0.plusSeconds(1));
+        run = engine.completeNode(run, "spec-shortener", Map.of("shortCodeAlphabet", "base62-7chars"), t0.plusSeconds(2));
+        run = engine.beginNode(run, "arch-shortener", t0.plusSeconds(3));
+        run = engine.completeNode(run, "arch-shortener", Map.of("storage", "redis"), t0.plusSeconds(4));
+
+        // Upstream spec changes -> arch-shortener must be invalidated and spec re-arms downstream
+        run = engine.replanFromUpstreamChange(
+                run,
+                "spec-shortener",
+                Map.of("shortCodeAlphabet", "base62-8chars"),
+                "Increased collision headroom requirement",
+                t0.plusSeconds(5)
+        );
+
+        assertEquals(NodeStatus.SUCCEEDED, run.stateOf("spec-shortener").status());
+        assertEquals(NodeStatus.READY, run.stateOf("arch-shortener").status());
+        assertTrue(run.auditTrail().stream().anyMatch(e -> e.eventType().equals("REPLAN_APPLIED")));
+    }
+
+    @Test
+    void applyFallbackMarksNodeSucceededWithFallbackMetadataAndUnblocksDownstream() {
+        ScenarioGraphFactory factory = new ScenarioGraphFactory();
+        WorkflowGraph graph = factory.build(ScenarioType.GREENFIELD, "wf-fallback");
+        OrchestrationEngine engine = new OrchestrationEngine();
+        Instant t0 = Instant.parse("2026-12-30T00:00:00Z");
+
+        WorkflowRun run = engine.start(WorkflowRun.create("run-fallback", graph, t0), t0);
+        run = engine.beginNode(run, "spec-shortener", t0.plusSeconds(1));
+        run = engine.applyFallback(
+                run,
+                "spec-shortener",
+                "default-base62-template",
+                Map.of("specDoc", "docs/fallback-spec.md"),
+                t0.plusSeconds(2)
+        );
+
+        assertEquals(NodeStatus.SUCCEEDED, run.stateOf("spec-shortener").status());
+        assertEquals("FALLBACK", run.stateOf("spec-shortener").artifacts().get("executionMode"));
+        assertEquals(NodeStatus.READY, run.stateOf("arch-shortener").status());
+        assertTrue(run.auditTrail().stream().anyMatch(e -> e.eventType().equals("NODE_FALLBACK_APPLIED")));
+    }
+
+    @Test
+    void collectUpstreamContextPreservesLineageFromSucceededDependencies() {
+        ScenarioGraphFactory factory = new ScenarioGraphFactory();
+        WorkflowGraph graph = factory.build(ScenarioType.GREENFIELD, "wf-lineage");
+        OrchestrationEngine engine = new OrchestrationEngine();
+        Instant t0 = Instant.parse("2026-12-30T00:00:00Z");
+
+        WorkflowRun run = engine.start(WorkflowRun.create("run-lineage", graph, t0), t0);
+        run = engine.beginNode(run, "spec-shortener", t0.plusSeconds(1));
+        run = engine.completeNode(run, "spec-shortener", Map.of("shortCodeAlphabet", "base62-7chars"), t0.plusSeconds(2));
+
+        Map<String, String> context = engine.collectUpstreamContext(run, "arch-shortener");
+        assertEquals("base62-7chars", context.get("spec-shortener.shortCodeAlphabet"));
+    }
+
+    @Test
+    void enforcePolicyGuardrailsBlocksViolationAndSafeStopsWorkflow() {
+        ScenarioGraphFactory factory = new ScenarioGraphFactory();
+        WorkflowGraph graph = factory.build(ScenarioType.GREENFIELD, "wf-policy");
+        OrchestrationEngine engine = new OrchestrationEngine();
+        Instant t0 = Instant.parse("2026-12-30T00:00:00Z");
+
+        WorkflowRun run = engine.start(WorkflowRun.create("run-policy", graph, t0), t0);
+        run = engine.enforcePolicyGuardrails(
+                run,
+                "sec-policy-check",
+                Map.of("policyScan", "FAILED", "openRedirectGuard", "DISABLED"),
+                t0.plusSeconds(1)
+        );
+
+        assertEquals(WorkflowStatus.SAFE_STOPPED, run.status());
+        assertEquals(2, run.metrics().policyViolationsBlocked());
+        assertTrue(run.auditTrail().stream().anyMatch(e -> e.eventType().equals("POLICY_GUARDRAIL_BLOCKED")));
+    }
+
     private WorkflowRun advanceSingleNode(WorkflowRun run, String nodeId, Instant at) {
         WorkflowRun started = engine.beginNode(run, nodeId, at);
         return engine.completeNode(started, nodeId, Map.of("step", nodeId), at);

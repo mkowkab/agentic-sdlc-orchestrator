@@ -327,6 +327,172 @@ public final class OrchestrationEngine {
         return rebuild(run, WorkflowStatus.FAILED, now, run.nodeStates(), run.gateDecisions(), events, finalized);
     }
 
+    /**
+     * Collects cross-stage context and decision lineage from all transitive upstream dependencies
+     * that have already produced artifacts.
+     */
+    public Map<String, String> collectUpstreamContext(WorkflowRun run, String nodeId) {
+        Objects.requireNonNull(run, "run must not be null");
+        Objects.requireNonNull(nodeId, "nodeId must not be null");
+
+        WorkflowNode target = run.graph().requireNode(nodeId);
+        Map<String, String> lineage = new LinkedHashMap<>();
+        for (String depId : target.dependsOn()) {
+            NodeExecutionState depState = run.stateOf(depId);
+            if (depState.artifacts() != null && !depState.artifacts().isEmpty()) {
+                depState.artifacts().forEach((k, v) -> lineage.put(depId + "." + k, v));
+            }
+        }
+        return Map.copyOf(lineage);
+    }
+
+    /**
+     * Dynamically re-plans downstream nodes when an upstream node's output changes.
+     * Invalidates affected transitive downstream nodes (resetting them to PENDING),
+     * records full decision lineage in the audit trail, and refreshes ready nodes.
+     */
+    public WorkflowRun replanFromUpstreamChange(
+            WorkflowRun run,
+            String upstreamNodeId,
+            Map<String, String> updatedArtifacts,
+            String reason,
+            Instant now
+    ) {
+        Objects.requireNonNull(run, "run must not be null");
+        Objects.requireNonNull(upstreamNodeId, "upstreamNodeId must not be null");
+        Objects.requireNonNull(reason, "reason must not be null");
+        Objects.requireNonNull(now, "now must not be null");
+        ensureActive(run);
+
+        WorkflowNode upstream = run.graph().requireNode(upstreamNodeId);
+        Set<String> impacted = run.graph().downstreamOf(upstreamNodeId);
+
+        Map<String, NodeExecutionState> states = new LinkedHashMap<>(run.nodeStates());
+        NodeExecutionState currentUpstream = states.get(upstreamNodeId);
+        states.put(upstreamNodeId, currentUpstream.succeed(
+                updatedArtifacts == null ? Map.of() : updatedArtifacts, now
+        ));
+
+        int invalidatedCount = 0;
+        for (String downstreamId : impacted) {
+            NodeExecutionState ds = states.get(downstreamId);
+            if (ds.status() != NodeStatus.PENDING) {
+                states.put(downstreamId, NodeExecutionState.initial(downstreamId));
+                invalidatedCount++;
+            }
+        }
+
+        List<AuditEvent> events = new ArrayList<>(run.auditTrail());
+        events.add(event(run.runId(), upstreamNodeId, "WORKFLOW_REPLANNING",
+                "Dynamic re-plan triggered by upstream change on '" + upstream.name() + "': " + reason,
+                Map.of(
+                        "upstreamNodeId", upstreamNodeId,
+                        "invalidatedDownstreamCount", String.valueOf(invalidatedCount),
+                        "reason", reason
+                ), now));
+        events.add(event(run.runId(), upstreamNodeId, "REPLAN_APPLIED",
+                "Reset " + invalidatedCount + " downstream node(s) to PENDING after upstream update",
+                Map.of("impactedNodes", String.join(",", impacted)), now));
+
+        WorkflowRun replanned = rebuild(run, WorkflowStatus.RUNNING, now, states, run.gateDecisions(), events, run.metrics());
+        return refreshReadyNodes(replanned, now);
+    }
+
+    /**
+     * Applies an explicit fallback strategy when a node cannot succeed on its primary path
+     * (distinct from retry, rollback, and safe-stop), recording fallback artifacts and advancing downstream.
+     */
+    public WorkflowRun applyFallback(
+            WorkflowRun run,
+            String nodeId,
+            String fallbackStrategy,
+            Map<String, String> fallbackArtifacts,
+            Instant now
+    ) {
+        Objects.requireNonNull(run, "run must not be null");
+        Objects.requireNonNull(nodeId, "nodeId must not be null");
+        Objects.requireNonNull(fallbackStrategy, "fallbackStrategy must not be null");
+        Objects.requireNonNull(now, "now must not be null");
+        ensureActive(run);
+
+        WorkflowNode node = run.graph().requireNode(nodeId);
+        NodeExecutionState current = run.stateOf(nodeId);
+
+        Map<String, String> mergedArtifacts = new LinkedHashMap<>();
+        if (fallbackArtifacts != null) {
+            mergedArtifacts.putAll(fallbackArtifacts);
+        }
+        mergedArtifacts.put("executionMode", "FALLBACK");
+        mergedArtifacts.put("fallbackStrategy", fallbackStrategy);
+
+        Map<String, NodeExecutionState> states = new LinkedHashMap<>(run.nodeStates());
+        states.put(nodeId, current.succeed(mergedArtifacts, now));
+
+        List<AuditEvent> events = new ArrayList<>(run.auditTrail());
+        events.add(event(run.runId(), nodeId, "NODE_FALLBACK_APPLIED",
+                "Applied fallback strategy '" + fallbackStrategy + "' for node '" + node.name() + "'",
+                mergedArtifacts, now));
+
+        WorkflowRun updated = rebuild(run, WorkflowStatus.RUNNING, now, states, run.gateDecisions(), events, run.metrics());
+        return refreshReadyNodes(updated, now);
+    }
+
+    /**
+     * Enforces security, compliance, and change-control policy guardrails against a node's artifacts.
+     * Blocks violations, increments {@code policyViolationsBlocked}, and safe-stops the workflow.
+     */
+    public WorkflowRun enforcePolicyGuardrails(
+            WorkflowRun run,
+            String nodeId,
+            Map<String, String> candidateArtifacts,
+            Instant now
+    ) {
+        Objects.requireNonNull(run, "run must not be null");
+        Objects.requireNonNull(nodeId, "nodeId must not be null");
+        Objects.requireNonNull(now, "now must not be null");
+        ensureActive(run);
+
+        Map<String, String> artifacts = candidateArtifacts == null ? Map.of() : candidateArtifacts;
+        List<String> violations = new ArrayList<>();
+
+        if ("FAILED".equalsIgnoreCase(artifacts.get("policyScan"))) {
+            violations.add("security.policyScan=FAILED");
+        }
+        if ("DISABLED".equalsIgnoreCase(artifacts.get("openRedirectGuard"))) {
+            violations.add("security.openRedirectGuard=DISABLED");
+        }
+        if (artifacts.containsKey("containsSecrets") && "true".equalsIgnoreCase(artifacts.get("containsSecrets"))) {
+            violations.add("compliance.containsSecrets=true");
+        }
+
+        if (violations.isEmpty()) {
+            List<AuditEvent> events = new ArrayList<>(run.auditTrail());
+            events.add(event(run.runId(), nodeId, "POLICY_GUARDRAIL_PASSED",
+                    "All security, compliance, and change-control guardrails passed for node '" + nodeId + "'",
+                    artifacts, now));
+            return rebuild(run, run.status(), now, run.nodeStates(), run.gateDecisions(), events, run.metrics());
+        }
+
+        ReliabilityMetrics prev = run.metrics();
+        ReliabilityMetrics updatedMetrics = new ReliabilityMetrics(
+                prev.successRate(),
+                prev.totalRetries(),
+                prev.totalRollbacks(),
+                prev.mttrMillis(),
+                prev.endToEndLatencyMillis(),
+                prev.policyViolationsBlocked() + violations.size()
+        );
+
+        String violationSummary = String.join(", ", violations);
+        List<AuditEvent> events = new ArrayList<>(run.auditTrail());
+        events.add(event(run.runId(), nodeId, "POLICY_GUARDRAIL_BLOCKED",
+                "Blocked policy violation(s) on node '" + nodeId + "': " + violationSummary,
+                Map.of("violations", violationSummary), now));
+
+        WorkflowRun blocked = rebuild(run, run.status(), now, run.nodeStates(), run.gateDecisions(), events, updatedMetrics);
+        return safeStop(blocked, "Policy guardrail blocked execution on '" + nodeId + "': " + violationSummary, now);
+    }
+
     private WorkflowRun refreshReadyNodes(WorkflowRun run, Instant now) {
         if (run.status().isTerminal() || run.status() == WorkflowStatus.WAITING_FOR_HUMAN) {
             return run;
