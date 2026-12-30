@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agentic SDLC Orchestrator Dashboard</title>
+    <style>
+        :root {
+            --bg: #0b101b;
+            --panel: #121a2a;
+            --panel-2: #182236;
+            --border: #26344d;
+            --text: #e6edf7;
+            --muted: #93a4bc;
+            --accent: #38bdf8;
+            --ok: #22c55e;
+            --warn: #f59e0b;
+            --bad: #ef4444;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+        }
+        header {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+            justify-content: space-between;
+            padding: 14px 20px;
+            background: var(--panel);
+            border-bottom: 1px solid var(--border);
+        }
+        .controls, .run-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+        }
+        select, input, button {
+            background: var(--panel-2);
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 7px 11px;
+            font-size: 13px;
+        }
+        button {
+            background: #0284c7;
+            border-color: #0ea5e9;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        button:hover { background: #0369a1; }
+        .badge {
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 700;
+            background: var(--panel-2);
+            border: 1px solid var(--border);
+        }
+        .badge.COMPLETED { color: var(--ok); border-color: rgba(34,197,94,.4); }
+        .badge.SAFE_STOPPED { color: var(--warn); border-color: rgba(245,158,11,.4); }
+        .badge.FAILED { color: var(--bad); border-color: rgba(239,68,68,.4); }
+        main {
+            padding: 18px 20px;
+            display: grid;
+            gap: 16px;
+        }
+        .kpis {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+            gap: 12px;
+        }
+        .kpi {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px 14px;
+        }
+        .kpi .label { font-size: 12px; color: var(--muted); }
+        .kpi .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+        .grid-main {
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 16px;
+        }
+        @media (max-width: 960px) { .grid-main { grid-template-columns: 1fr; } }
+        .card {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 14px 16px;
+        }
+        .card h2 {
+            margin: 0 0 12px 0;
+            font-size: 15px;
+            color: var(--text);
+        }
+        .dag-nodes {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+        }
+        .node-box {
+            min-width: 170px;
+            padding: 10px 12px;
+            border-radius: 8px;
+            background: var(--panel-2);
+            border: 1px solid var(--border);
+            cursor: pointer;
+            transition: border-color .15s ease, transform .15s ease;
+        }
+        .node-box:hover { transform: translateY(-1px); border-color: var(--accent); }
+        .node-box.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+        .node-id { font-weight: 700; font-size: 13px; }
+        .node-type { font-size: 11px; color: var(--muted); margin-top: 2px; }
+        .node-status { font-size: 11px; font-weight: 700; margin-top: 6px; }
+        .status-SUCCEEDED { color: var(--ok); }
+        .status-FAILED { color: var(--bad); }
+        .status-SKIPPED, .status-PENDING { color: var(--muted); }
+        .arrow { color: var(--muted); font-weight: 700; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+        }
+        th, td {
+            text-align: left;
+            padding: 6px 8px;
+            border-bottom: 1px solid var(--border);
+            word-break: break-word;
+        }
+        th { color: var(--muted); font-weight: 600; width: 38%; }
+        .audit-log {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 12px;
+            max-height: 240px;
+            overflow-y: auto;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 10px;
+        }
+        .audit-line { padding: 3px 0; border-bottom: 1px dashed rgba(147,164,188,.15); }
+        .muted { color: var(--muted); font-size: 12px; }
+    </style>
+</head>
+<body>
+<header>
+    <div class="run-meta">
+        <strong>Agentic SDLC Orchestrator</strong>
+        <select id="runSelect" title="Select Run ID"></select>
+        <span id="runStatus" class="badge">-</span>
+    </div>
+    <div class="controls">
+        <select id="scenarioSelect">
+            <option value="GREENFIELD">GREENFIELD</option>
+            <option value="BROWNFIELD">BROWNFIELD</option>
+            <option value="AMBIGUOUS">AMBIGUOUS</option>
+        </select>
+        <label class="muted"><input type="checkbox" id="rejectGates" /> --reject-gates</label>
+        <input type="text" id="failNode" placeholder="--fail-node (optional)" style="width:170px;" />
+        <button id="triggerBtn" onclick="triggerRun()">Trigger New Run</button>
+    </div>
+</header>
+
+<main>
+    <section class="kpis" id="kpiStrip"></section>
+
+    <section class="grid-main">
+        <div class="card">
+            <h2>DAG Workflow Graph</h2>
+            <div id="dagGraph" class="dag-nodes"></div>
+        </div>
+        <div class="card">
+            <h2>Node Artifact Inspector</h2>
+            <div id="inspectorTitle" class="muted" style="margin-bottom:8px;">Click a node to inspect artifacts</div>
+            <table id="artifactTable"></table>
+        </div>
+    </section>
+
+    <section class="card">
+        <h2>Audit Trail Event Stream</h2>
+        <div id="auditLog" class="audit-log"></div>
+    </section>
+</main>
+
+<script>
+    let currentState = null;
+    let selectedNodeId = null;
+
+    async function loadRuns(preferredRunId = null) {
+        const res = await fetch('/api/runs');
+        const data = await res.json();
+        const sel = document.getElementById('runSelect');
+        sel.innerHTML = '';
+        for (const r of (data.runs || [])) {
+            const opt = document.createElement('option');
+            opt.value = r.runId;
+            opt.textContent = r.runId;
+            sel.appendChild(opt);
+        }
+        if (preferredRunId && [...sel.options].some(o => o.value === preferredRunId)) {
+            sel.value = preferredRunId;
+        }
+        if (sel.value) {
+            await loadRunState(sel.value);
+        }
+    }
+
+    async function loadRunState(runId) {
+        const res = await fetch('/api/run/' + encodeURIComponent(runId));
+        if (!res.ok) return;
+        currentState = await res.json();
+        selectedNodeId = null;
+        renderAll();
+    }
+
+    async function triggerRun() {
+        const btn = document.getElementById('triggerBtn');
+        btn.disabled = true;
+        try {
+            const scenario = document.getElementById('scenarioSelect').value;
+            const rejectGates = document.getElementById('rejectGates').checked;
+            const failNode = document.getElementById('failNode').value.trim();
+            const qs = new URLSearchParams({
+                scenario,
+                rejectGates: String(rejectGates),
+                failNode
+            });
+            const res = await fetch('/api/runs?' + qs.toString(), { method: 'POST' });
+            const body = await res.json();
+            await loadRuns(body.runId || null);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    function renderAll() {
+        if (!currentState) return;
+        const statusBadge = document.getElementById('runStatus');
+        statusBadge.textContent = currentState.status || 'UNKNOWN';
+        statusBadge.className = 'badge ' + (currentState.status || '');
+
+        renderKpis(currentState.metrics || {}, currentState.nodeStates || {});
+        renderDag(currentState.graph || {}, currentState.nodeStates || {});
+        renderAudit(currentState.auditTrail || []);
+        document.getElementById('artifactTable').innerHTML = '';
+        document.getElementById('inspectorTitle').textContent = 'Click a node to inspect artifacts';
+    }
+
+    function renderKpis(metrics, nodeStates) {
+        const states = Object.values(nodeStates);
+        const succeeded = states.filter(n => n.status === 'SUCCEEDED').length;
+        const successPct = metrics.successRate != null ? Math.round(metrics.successRate * 100) + '%' : '-';
+        const items = [
+            ['End-to-End Latency', (metrics.endToEndLatencyMillis ?? 0) + ' ms'],
+            ['Success Rate', successPct],
+            ['Retries', metrics.totalRetries ?? 0],
+            ['Rollbacks', metrics.totalRollbacks ?? 0],
+            ['Policy Violations Blocked', metrics.policyViolationsBlocked ?? 0],
+            ['Nodes Succeeded', succeeded + ' / ' + states.length]
+        ];
+        document.getElementById('kpiStrip').innerHTML = items.map(([label, val]) => `
+        <div class="kpi">
+          <div class="label">${label}</div>
+          <div class="val">${val}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderDag(graph, nodeStates) {
+        const nodesMap = graph.nodesById || {};
+        const nodes = Object.values(nodesMap);
+        const container = document.getElementById('dagGraph');
+        container.innerHTML = '';
+
+        nodes.forEach((node, idx) => {
+            const st = nodeStates[node.id] || {};
+            const status = st.status || 'PENDING';
+            const div = document.createElement('div');
+            div.className = 'node-box' + (selectedNodeId === node.id ? ' selected' : '');
+            div.onclick = () => selectNode(node.id);
+            div.innerHTML = `
+          <div class="node-id">${node.id}</div>
+          <div class="node-type">${node.type || ''}</div>
+          <div class="node-status status-${status}">${status} (attempt ${st.attempt ?? 1})</div>
+        `;
+            container.appendChild(div);
+
+            if (idx < nodes.length - 1) {
+                const arrow = document.createElement('span');
+                arrow.className = 'arrow';
+                arrow.textContent = '->';
+                container.appendChild(arrow);
+            }
+        });
+    }
+
+    function selectNode(nodeId) {
+        selectedNodeId = nodeId;
+        renderDag(currentState.graph || {}, currentState.nodeStates || {});
+        const st = (currentState.nodeStates || {})[nodeId] || {};
+        const artifacts = st.artifacts || {};
+        document.getElementById('inspectorTitle').textContent = nodeId + ' (' + (st.status || '') + ')';
+        const rows = Object.entries(artifacts).map(([k, v]) =>
+            `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(String(v))}</td></tr>`
+        );
+        if (st.lastError) {
+            rows.unshift(`<tr><th>lastError</th><td style="color:var(--bad)">${escapeHtml(String(st.lastError))}</td></tr>`);
+        }
+        document.getElementById('artifactTable').innerHTML = rows.join('') || '<tr><td class="muted">No artifacts</td></tr>';
+    }
+
+    function renderAudit(events) {
+        const el = document.getElementById('auditLog');
+        el.innerHTML = events.map(ev => {
+            const ts = (ev.timestamp || '').split('T')[1] || ev.timestamp || '';
+            return `<div class="audit-line"><strong>${escapeHtml(ts)}</strong> · <span style="color:var(--accent)">${escapeHtml(ev.eventType || '')}</span> · ${escapeHtml(ev.nodeId || '')}: ${escapeHtml(ev.message || '')}</div>`;
+        }).join('');
+    }
+
+    function escapeHtml(str) {
+        return str
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;');
+    }
+
+    document.getElementById('runSelect').addEventListener('change', (e) => loadRunState(e.target.value));
+    loadRuns();
+</script>
+</body>
+</html>
