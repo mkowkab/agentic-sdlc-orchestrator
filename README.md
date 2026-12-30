@@ -28,9 +28,39 @@ A containerized, DAG-driven SDLC orchestration engine built with **Java 26**, **
 - **Orchestration:** Surfaces human-in-the-loop approval gates; when paired with `--reject-gates`, records `HUMAN_GATE_REJECTED`, increments `policyViolationsBlocked`, and transitions safely to `SAFE_STOPPED` without executing downstream nodes.
 - **Validation:** Confirms blocked transitions never advance past failed gates and that `audit-trail.jsonl` captures the rejection rationale and terminal safe-stop event.
 
+## Final Engineering Summary
+
+### Plan & Rationale
+This solution pairs a **deterministic, DAG-based SDLC orchestration engine** (`com.orchestrator.engine`) with a **runnable URL shortener domain service** (`com.orchestrator.shortener`). Rather than linear task chaining, every workflow is modeled as a validated Directed Acyclic Graph (cycle detection + topological ordering) supporting parallel execution with join synchronization (`sec-audit` and `test-regression` converging on `sec-compat-gate` in `BROWNFIELD`), explicit entry/exit gates, and controlled autonomy where agents execute multi-step work while humans retain approval and final quality oversight.
+
+### Key Artifacts
+- **Orchestration Core (`app`, `domain`, `engine`, `execution`):**
+    - `OrchestratorRunner`: CLI/Docker entry point supporting scenario selection and fault/gate flags (`--reject-gates`, `--fail-node`).
+    - `WorkflowGraph` & `ScenarioGraphFactory`: Validated DAG definitions for `GREENFIELD`, `BROWNFIELD`, and `AMBIGUOUS` scenarios.
+    - `OrchestrationEngine`: Deterministic state machine implementing retries (`NODE_RETRY_SCHEDULED`), rollback (`WORKFLOW_ROLLBACK`), safe-stop (`SAFE_STOPPED`), human gates (`HUMAN_GATE_PENDING`/`APPROVED`/`REJECTED`), dynamic re-planning on upstream changes (`replanFromUpstreamChange`), explicit fallback execution (`applyFallback`), cross-stage context/lineage collection (`collectUpstreamContext`), and policy guardrail enforcement (`enforcePolicyGuardrails`).
+    - `SimulatedSdlcExecutor`: Deterministic stage executor with configurable transient failure and hard-failure injection.
+- **Persistence & Observability (`persistence`):**
+    - `WorkflowPersistenceStore`: Writes per-run state snapshots (`run-state.json`) and append-only event logs (`audit-trail.jsonl`) under `data/runs/<runId>/`, capturing reliability metrics (`successRate`, `totalRetries`, `totalRollbacks`, `mttrMillis`, `endToEndLatencyMillis`, and `policyViolationsBlocked`).
+- **Domain Service (`shortener`):**
+    - `UrlShortenerService`: Implements Base62 shortening with idempotent URL reuse and custom aliases, redirect resolution with TTL expiration, click/unique-visitor/referrer/daily analytics, open-redirect and scheme validation, per-client sliding-window rate limiting, and bounded retry with fallback (`executeWithRetry`).
+- **Tests & Containerization:**
+    - JUnit 5 suites across `OrchestrationEngineTest`, `WorkflowGraphTest`, `WorkflowPersistenceStoreTest`, and `UrlShortenerServiceTest`.
+    - Multi-stage `Dockerfile` and `docker-compose.yml` for reproducible Java 26 / Maven builds and isolated non-root execution.
+
+### Validation & Risk Controls
+- **Automated Verification:** Unit tests verify DAG cycle detection, topological ordering, parallel join readiness, retry exhaustion and rollback, human-gate rejection and safe-stop, dynamic re-planning invalidation, fallback metadata propagation, upstream lineage collection, policy guardrail blocking, persistence round-tripping, and URL shortener analytics/security/rate-limiting rules.
+- **Security & Compliance Guardrails:** Blocks unsafe URL schemes (`javascript:`, non-`http/https`), blocks restricted redirect hosts (`localhost`, `127.0.0.1`, `0.0.0.0`), enforces per-client rate limiting, and halts workflows in `SAFE_STOPPED` when policy checks fail or report secret exposure.
+
+### Assumptions, Limitations & Trade-Offs
+- **Assumptions:** Execution runs locally or in Docker with Java 26 and Maven 3.9+. All scenarios run deterministically for repeatable evaluation and audit inspection.
+- **Limitations:** `UrlShortenerService` uses thread-safe in-memory concurrent collections rather than an external distributed store (e.g., Redis/PostgreSQL), and `WorkflowPersistenceStore` writes JSON/JSONL files to local disk rather than a centralized observability backend. No live HTTP server layer is exposed.
+- **Trade-Offs:** Self-contained in-memory domain storage and file-based JSON/JSONL audit persistence optimize for portability, zero external infrastructure, fast `mvn test` cycles, and `jq` inspectability at the cost of horizontal scaling and multi-node persistence durability.
+
+
 ## Local Maven Commands
 
 ```bash
 mvn test
 mvn -B test
 mvn -B clean test
+
