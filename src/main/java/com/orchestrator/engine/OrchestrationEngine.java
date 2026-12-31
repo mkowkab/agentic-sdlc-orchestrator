@@ -24,6 +24,25 @@ import java.util.UUID;
  */
 public final class OrchestrationEngine {
 
+    public static final int DEFAULT_MAX_ROLLBACKS = 3;
+
+    private final int maxRollbacks;
+
+    public OrchestrationEngine() {
+        this(DEFAULT_MAX_ROLLBACKS);
+    }
+
+    public OrchestrationEngine(int maxRollbacks) {
+        if (maxRollbacks < 0) {
+            throw new IllegalArgumentException("maxRollbacks must be >= 0");
+        }
+        this.maxRollbacks = maxRollbacks;
+    }
+
+    public int maxRollbacks() {
+        return maxRollbacks;
+    }
+
     /**
      * Starts a created run and promotes root/unblocked nodes to {@link NodeStatus#READY}.
      */
@@ -153,7 +172,9 @@ public final class OrchestrationEngine {
     }
 
     /**
-     * Completes a {@link NodeStatus#RUNNING} node with produced artifacts and schedules newly unblocked nodes.
+     * Completes a {@link NodeStatus#RUNNING} node after enforcing policy guardrails against its artifacts.
+     * If guardrails block execution, the workflow transitions to {@link WorkflowStatus#SAFE_STOPPED}
+     * and the node is not marked {@link NodeStatus#SUCCEEDED}.
      */
     public WorkflowRun completeNode(WorkflowRun run, String nodeId, Map<String, String> artifacts, Instant now) {
         Objects.requireNonNull(run, "run must not be null");
@@ -166,15 +187,21 @@ public final class OrchestrationEngine {
             throw new IllegalStateException("Node '" + nodeId + "' must be RUNNING to complete, was " + current.status());
         }
 
-        Map<String, NodeExecutionState> states = new LinkedHashMap<>(run.nodeStates());
+        // Enforce policy guardrails before completing any node
+        WorkflowRun guarded = enforcePolicyGuardrails(run, nodeId, artifacts, now);
+        if (guarded.status().isTerminal()) {
+            return guarded;
+        }
+
+        Map<String, NodeExecutionState> states = new LinkedHashMap<>(guarded.nodeStates());
         states.put(nodeId, current.succeed(artifacts, now));
 
-        List<AuditEvent> events = new ArrayList<>(run.auditTrail());
-        events.add(event(run.runId(), nodeId, "NODE_SUCCEEDED",
+        List<AuditEvent> events = new ArrayList<>(guarded.auditTrail());
+        events.add(event(guarded.runId(), nodeId, "NODE_SUCCEEDED",
                 "Completed node '" + node.name() + "'",
                 artifacts == null ? Map.of() : artifacts, now));
 
-        WorkflowRun updated = rebuild(run, WorkflowStatus.RUNNING, now, states, run.gateDecisions(), events, run.metrics());
+        WorkflowRun updated = rebuild(guarded, WorkflowStatus.RUNNING, now, states, guarded.gateDecisions(), events, guarded.metrics());
         return refreshReadyNodes(updated, now);
     }
 
@@ -238,12 +265,25 @@ public final class OrchestrationEngine {
     /**
      * Triggers an explicit rollback to {@code targetNodeId}, marking downstream nodes as {@link NodeStatus#ROLLED_BACK}
      * and resetting the target node to {@link NodeStatus#READY} for recovery.
+     * Enforces {@link #maxRollbacks()} by safe-stopping if the cap is reached.
+     * Returns {@link WorkflowStatus#ROLLING_BACK}; subsequent {@link #refreshReadyNodes(WorkflowRun, Instant)}
+     * calls reset {@link NodeStatus#ROLLED_BACK} nodes back to {@link NodeStatus#PENDING} and resume execution.
      */
     public WorkflowRun rollbackTo(WorkflowRun run, String targetNodeId, String reason, Instant now) {
         Objects.requireNonNull(run, "run must not be null");
         Objects.requireNonNull(targetNodeId, "targetNodeId must not be null");
         Objects.requireNonNull(reason, "reason must not be null");
         Objects.requireNonNull(now, "now must not be null");
+
+        ReliabilityMetrics prev = run.metrics();
+        if (prev.totalRollbacks() >= maxRollbacks) {
+            List<AuditEvent> capEvents = new ArrayList<>(run.auditTrail());
+            capEvents.add(event(run.runId(), targetNodeId, "ROLLBACK_CAP_REACHED",
+                    "Rollback cap (" + maxRollbacks + ") reached; refusing further rollback to '" + targetNodeId + "': " + reason,
+                    Map.of("maxRollbacks", String.valueOf(maxRollbacks), "totalRollbacks", String.valueOf(prev.totalRollbacks())), now));
+            WorkflowRun capped = rebuild(run, run.status(), now, run.nodeStates(), run.gateDecisions(), capEvents, prev);
+            return safeStop(capped, "Exceeded maxRollbacks (" + maxRollbacks + "): " + reason, now);
+        }
 
         WorkflowNode target = run.graph().requireNode(targetNodeId);
         Set<String> affectedDownstream = run.graph().downstreamOf(targetNodeId);
@@ -252,12 +292,11 @@ public final class OrchestrationEngine {
         for (String downstreamId : affectedDownstream) {
             NodeExecutionState dsState = states.get(downstreamId);
             if (dsState.status() != NodeStatus.PENDING) {
-                states.put(downstreamId, dsState.withStatus(NodeStatus.ROLLED_BACK, now));
+                states.put(downstreamId, NodeExecutionState.initial(downstreamId).withStatus(NodeStatus.ROLLED_BACK, now));
             }
         }
         states.put(targetNodeId, NodeExecutionState.initial(targetNodeId).withStatus(NodeStatus.READY, now));
 
-        ReliabilityMetrics prev = run.metrics();
         long mttr = Math.max(prev.mttrMillis(), Duration.between(run.startedAt(), now).toMillis());
         ReliabilityMetrics updatedMetrics = new ReliabilityMetrics(
                 prev.successRate(),
@@ -270,8 +309,14 @@ public final class OrchestrationEngine {
 
         List<AuditEvent> events = new ArrayList<>(run.auditTrail());
         events.add(event(run.runId(), targetNodeId, "WORKFLOW_ROLLBACK",
-                "Rolled back to '" + target.name() + "' (" + affectedDownstream.size() + " downstream nodes invalidated): " + reason,
-                Map.of("targetNodeId", targetNodeId, "rolledBackCount", String.valueOf(affectedDownstream.size())), now));
+                "Rolled back to '" + target.name() + "' (" + affectedDownstream.size() + " downstream nodes invalidated; "
+                        + updatedMetrics.totalRollbacks() + "/" + maxRollbacks + "): " + reason,
+                Map.of(
+                        "targetNodeId", targetNodeId,
+                        "rolledBackCount", String.valueOf(affectedDownstream.size()),
+                        "rollbackCount", String.valueOf(updatedMetrics.totalRollbacks()),
+                        "maxRollbacks", String.valueOf(maxRollbacks)
+                ), now));
 
         return rebuild(run, WorkflowStatus.ROLLING_BACK, now, states, run.gateDecisions(), events, updatedMetrics);
     }
@@ -502,10 +547,19 @@ public final class OrchestrationEngine {
         List<AuditEvent> events = new ArrayList<>(run.auditTrail());
         boolean anyChanged = false;
 
+        // Recover ROLLED_BACK downstream nodes back to PENDING so they can re-execute once upstream succeeds
+        for (String nodeId : run.graph().topologicalOrder()) {
+            NodeExecutionState state = states.get(nodeId);
+            if (state.status() == NodeStatus.ROLLED_BACK) {
+                states.put(nodeId, NodeExecutionState.initial(nodeId));
+                anyChanged = true;
+            }
+        }
+
         for (String nodeId : run.graph().topologicalOrder()) {
             WorkflowNode node = run.graph().requireNode(nodeId);
             NodeExecutionState state = states.get(nodeId);
-            if (state.status() == NodeStatus.PENDING && dependenciesSucceeded(run, node)) {
+            if (state.status() == NodeStatus.PENDING && dependenciesSucceeded(states, node)) {
                 states.put(nodeId, state.withStatus(NodeStatus.READY, now));
                 events.add(event(run.runId(), nodeId, "NODE_READY",
                         "Node '" + node.name() + "' is ready for execution",
@@ -540,8 +594,12 @@ public final class OrchestrationEngine {
     }
 
     private boolean dependenciesSucceeded(WorkflowRun run, WorkflowNode node) {
+        return dependenciesSucceeded(run.nodeStates(), node);
+    }
+
+    private boolean dependenciesSucceeded(Map<String, NodeExecutionState> states, WorkflowNode node) {
         for (String depId : node.dependsOn()) {
-            if (run.stateOf(depId).status() != NodeStatus.SUCCEEDED) {
+            if (states.get(depId).status() != NodeStatus.SUCCEEDED) {
                 return false;
             }
         }

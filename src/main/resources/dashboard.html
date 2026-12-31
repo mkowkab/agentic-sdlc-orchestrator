@@ -6,16 +6,16 @@
     <title>Agentic SDLC Orchestrator Dashboard</title>
     <style>
         :root {
-            --bg: #0b101b;
-            --panel: #121a2a;
-            --panel-2: #182236;
-            --border: #26344d;
-            --text: #e6edf7;
-            --muted: #93a4bc;
-            --accent: #38bdf8;
-            --ok: #22c55e;
-            --warn: #f59e0b;
-            --bad: #ef4444;
+            --bg: #0f141d;
+            --panel: #161d29;
+            --panel-2: #1d2636;
+            --border: #2c384d;
+            --text: #e6ecf5;
+            --muted: #98a6bd;
+            --accent: #60a5fa;
+            --ok: #34d399;
+            --warn: #fbbf24;
+            --bad: #f87171;
         }
         * { box-sizing: border-box; }
         body {
@@ -49,12 +49,22 @@
             font-size: 13px;
         }
         button {
-            background: #0284c7;
-            border-color: #0ea5e9;
+            background: #2563eb;
+            border-color: #3b82f6;
             font-weight: 600;
             cursor: pointer;
         }
-        button:hover { background: #0369a1; }
+        button:hover { background: #1d4ed8; }
+        button.approve-btn {
+            background: #059669;
+            border-color: #10b981;
+        }
+        button.approve-btn:hover { background: #047857; }
+        button.reject-btn {
+            background: #dc2626;
+            border-color: #ef4444;
+        }
+        button.reject-btn:hover { background: #b91c1c; }
         .badge {
             padding: 4px 10px;
             border-radius: 999px;
@@ -63,9 +73,24 @@
             background: var(--panel-2);
             border: 1px solid var(--border);
         }
-        .badge.COMPLETED { color: var(--ok); border-color: rgba(34,197,94,.4); }
-        .badge.SAFE_STOPPED { color: var(--warn); border-color: rgba(245,158,11,.4); }
-        .badge.FAILED { color: var(--bad); border-color: rgba(239,68,68,.4); }
+        .badge.COMPLETED { color: var(--ok); border-color: rgba(52,211,153,.4); }
+        .badge.WAITING_FOR_HUMAN { color: var(--accent); border-color: rgba(96,165,250,.45); }
+        .badge.SAFE_STOPPED { color: var(--warn); border-color: rgba(251,191,36,.4); }
+        .badge.FAILED { color: var(--bad); border-color: rgba(248,113,113,.4); }
+        .gate-banner {
+            display: none;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 12px 16px;
+            border-radius: 8px;
+            background: rgba(96, 165, 250, 0.08);
+            border: 1px solid rgba(96, 165, 250, 0.35);
+        }
+        .gate-banner.active { display: flex; }
+        .gate-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .gate-error { color: var(--bad); font-size: 12px; margin-top: 4px; }
         main {
             padding: 18px 20px;
             display: grid;
@@ -86,7 +111,7 @@
         .kpi .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
         .grid-main {
             display: grid;
-            grid-template-columns: 2fr 1fr;
+            grid-template-columns: 2.2fr 1fr;
             gap: 16px;
         }
         @media (max-width: 960px) { .grid-main { grid-template-columns: 1fr; } }
@@ -101,30 +126,70 @@
             font-size: 15px;
             color: var(--text);
         }
-        .dag-nodes {
+        .dag-canvas-wrap {
+            position: relative;
+            overflow-x: auto;
+            padding: 8px 4px 12px;
+        }
+        .dag-svg {
+            position: absolute;
+            top: 0;
+            left: 0;
+            pointer-events: none;
+            z-index: 1;
+        }
+        .dag-tiers {
+            position: relative;
+            z-index: 2;
             display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-            align-items: center;
+            align-items: flex-start;
+            gap: 44px;
+            min-height: 140px;
+        }
+        .dag-tier {
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            min-width: 190px;
+        }
+        .dag-tier-label {
+            font-size: 11px;
+            color: var(--muted);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            margin-bottom: 2px;
         }
         .node-box {
-            min-width: 170px;
+            width: 190px;
             padding: 10px 12px;
             border-radius: 8px;
             background: var(--panel-2);
             border: 1px solid var(--border);
             cursor: pointer;
-            transition: border-color .15s ease, transform .15s ease;
+            transition: border-color .15s ease, transform .15s ease, box-shadow .15s ease;
         }
         .node-box:hover { transform: translateY(-1px); border-color: var(--accent); }
         .node-box.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+        .node-box.related-dep { border-color: var(--ok); }
+        .node-box.related-child { border-color: var(--warn); }
         .node-id { font-weight: 700; font-size: 13px; }
         .node-type { font-size: 11px; color: var(--muted); margin-top: 2px; }
+        .node-deps { font-size: 11px; color: var(--muted); margin-top: 4px; }
         .node-status { font-size: 11px; font-weight: 700; margin-top: 6px; }
         .status-SUCCEEDED { color: var(--ok); }
         .status-FAILED { color: var(--bad); }
-        .status-SKIPPED, .status-PENDING { color: var(--muted); }
-        .arrow { color: var(--muted); font-weight: 700; }
+        .status-WAITING_APPROVAL { color: var(--accent); }
+        .status-RUNNING { color: var(--accent); }
+        .status-ROLLED_BACK { color: var(--warn); }
+        .status-SKIPPED, .status-PENDING, .status-READY { color: var(--muted); }
+        .dag-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 14px;
+            margin-top: 10px;
+            font-size: 11px;
+            color: var(--muted);
+        }
         table {
             width: 100%;
             border-collapse: collapse;
@@ -147,7 +212,7 @@
             border-radius: 6px;
             padding: 10px;
         }
-        .audit-line { padding: 3px 0; border-bottom: 1px dashed rgba(147,164,188,.15); }
+        .audit-line { padding: 3px 0; border-bottom: 1px dashed rgba(152,166,189,.15); }
         .muted { color: var(--muted); font-size: 12px; }
     </style>
 </head>
@@ -171,12 +236,33 @@
 </header>
 
 <main>
+    <section id="gateBanner" class="gate-banner">
+        <div>
+            <strong>Human Gate Approval Required</strong>
+            <div id="gateDetails" class="muted">Run is paused awaiting a human gate decision.</div>
+            <div id="gateError" class="gate-error"></div>
+        </div>
+        <div class="gate-actions">
+            <input type="text" id="gateReviewer" placeholder="reviewer (e.g. lead-architect)" value="lead-architect" style="width:175px;" />
+            <input type="text" id="gateReason" placeholder="decision reason (optional)" style="width:210px;" />
+            <button class="approve-btn" onclick="decideGate(true)">Approve Gate</button>
+            <button class="reject-btn" onclick="decideGate(false)">Reject Gate</button>
+        </div>
+    </section>
+
     <section class="kpis" id="kpiStrip"></section>
 
     <section class="grid-main">
         <div class="card">
-            <h2>DAG Workflow Graph</h2>
-            <div id="dagGraph" class="dag-nodes"></div>
+            <h2>DAG Workflow Graph (Dependency Tiers &amp; Edges)</h2>
+            <div id="dagCanvasWrap" class="dag-canvas-wrap">
+                <svg id="dagSvg" class="dag-svg"></svg>
+                <div id="dagGraph" class="dag-tiers"></div>
+            </div>
+            <div class="dag-legend">
+                <span>Arrows show <code>upstream -&gt; downstream</code> dependency edges.</span>
+                <span>Click a node to inspect artifacts &amp; highlight upstream (green) / downstream (amber) links.</span>
+            </div>
         </div>
         <div class="card">
             <h2>Node Artifact Inspector</h2>
@@ -242,12 +328,69 @@
         }
     }
 
+    function findWaitingGateNodeId(nodeStates) {
+        for (const [nodeId, st] of Object.entries(nodeStates || {})) {
+            if (st && st.status === 'WAITING_APPROVAL') {
+                return nodeId;
+            }
+        }
+        return null;
+    }
+
+    async function decideGate(approved) {
+        if (!currentState || !currentState.runId) return;
+        const errEl = document.getElementById('gateError');
+        errEl.textContent = '';
+        const gateNodeId = findWaitingGateNodeId(currentState.nodeStates);
+        const reviewer = (document.getElementById('gateReviewer').value || 'lead-architect').trim();
+        const customReason = document.getElementById('gateReason').value.trim();
+        const reason = customReason || (approved ? 'Approved via dashboard' : 'Rejected via dashboard');
+
+        try {
+            const res = await fetch('/api/run/' + encodeURIComponent(currentState.runId) + '/gate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    nodeId: gateNodeId,
+                    reviewer,
+                    approved,
+                    reason
+                })
+            });
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                errEl.textContent = body.error || ('Gate request failed (' + res.status + ')');
+                return;
+            }
+            await loadRunState(currentState.runId);
+        } catch (err) {
+            errEl.textContent = err && err.message ? err.message : 'Network error submitting gate decision';
+        }
+    }
+
+    function renderGateBanner() {
+        const banner = document.getElementById('gateBanner');
+        const details = document.getElementById('gateDetails');
+        const errEl = document.getElementById('gateError');
+        errEl.textContent = '';
+        if (!currentState || currentState.status !== 'WAITING_FOR_HUMAN') {
+            banner.classList.remove('active');
+            return;
+        }
+        const gateNodeId = findWaitingGateNodeId(currentState.nodeStates);
+        details.textContent = gateNodeId
+            ? `Run ${currentState.runId} is paused at gate "${gateNodeId}". Approve or reject to resume execution.`
+            : `Run ${currentState.runId} is paused awaiting human approval.`;
+        banner.classList.add('active');
+    }
+
     function renderAll() {
         if (!currentState) return;
         const statusBadge = document.getElementById('runStatus');
         statusBadge.textContent = currentState.status || 'UNKNOWN';
         statusBadge.className = 'badge ' + (currentState.status || '');
 
+        renderGateBanner();
         renderKpis(currentState.metrics || {}, currentState.nodeStates || {});
         renderDag(currentState.graph || {}, currentState.nodeStates || {});
         renderAudit(currentState.auditTrail || []);
@@ -275,32 +418,164 @@
       `).join('');
     }
 
+    function computeDependencyTiers(graph) {
+        const rawNodes = Array.isArray(graph.nodes)
+            ? graph.nodes
+            : Object.values(graph.nodesById || {});
+        const byId = new Map(rawNodes.map(n => [n.id, n]));
+        const depthCache = new Map();
+        const visiting = new Set();
+
+        function depthOf(nodeId) {
+            if (depthCache.has(nodeId)) return depthCache.get(nodeId);
+            if (visiting.has(nodeId)) return 0;
+            visiting.add(nodeId);
+            const node = byId.get(nodeId);
+            const deps = node && Array.isArray(node.dependsOn) ? node.dependsOn : [];
+            let maxDepDepth = -1;
+            for (const depId of deps) {
+                if (byId.has(depId)) {
+                    maxDepDepth = Math.max(maxDepDepth, depthOf(depId));
+                }
+            }
+            visiting.delete(nodeId);
+            const depth = maxDepDepth + 1;
+            depthCache.set(nodeId, depth);
+            return depth;
+        }
+
+        const tiersMap = new Map();
+        for (const node of rawNodes) {
+            const d = depthOf(node.id);
+            if (!tiersMap.has(d)) tiersMap.set(d, []);
+            tiersMap.get(d).push(node);
+        }
+
+        const sortedDepths = [...tiersMap.keys()].sort((a, b) => a - b);
+        return {
+            rawNodes,
+            byId,
+            tiers: sortedDepths.map(d => ({ depth: d, nodes: tiersMap.get(d) }))
+        };
+    }
+
     function renderDag(graph, nodeStates) {
-        const nodesMap = graph.nodesById || {};
-        const nodes = Object.values(nodesMap);
+        const { rawNodes, byId, tiers } = computeDependencyTiers(graph || {});
         const container = document.getElementById('dagGraph');
         container.innerHTML = '';
 
-        nodes.forEach((node, idx) => {
-            const st = nodeStates[node.id] || {};
-            const status = st.status || 'PENDING';
-            const div = document.createElement('div');
-            div.className = 'node-box' + (selectedNodeId === node.id ? ' selected' : '');
-            div.onclick = () => selectNode(node.id);
-            div.innerHTML = `
-          <div class="node-id">${node.id}</div>
-          <div class="node-type">${node.type || ''}</div>
-          <div class="node-status status-${status}">${status} (attempt ${st.attempt ?? 1})</div>
-        `;
-            container.appendChild(div);
+        const selectedDeps = new Set(
+            selectedNodeId && byId.get(selectedNodeId) && Array.isArray(byId.get(selectedNodeId).dependsOn)
+                ? byId.get(selectedNodeId).dependsOn
+                : []
+        );
+        const selectedChildren = new Set(
+            selectedNodeId
+                ? rawNodes
+                    .filter(n => Array.isArray(n.dependsOn) && n.dependsOn.includes(selectedNodeId))
+                    .map(n => n.id)
+                : []
+        );
 
-            if (idx < nodes.length - 1) {
-                const arrow = document.createElement('span');
-                arrow.className = 'arrow';
-                arrow.textContent = '->';
-                container.appendChild(arrow);
-            }
+        tiers.forEach((tier) => {
+            const tierCol = document.createElement('div');
+            tierCol.className = 'dag-tier';
+
+            const tierLabel = document.createElement('div');
+            tierLabel.className = 'dag-tier-label';
+            tierLabel.textContent = tier.depth === 0 ? 'Stage 0 (Roots)' : `Stage ${tier.depth}`;
+            tierCol.appendChild(tierLabel);
+
+            tier.nodes.forEach((node) => {
+                const st = nodeStates[node.id] || {};
+                const status = st.status || 'PENDING';
+                const deps = Array.isArray(node.dependsOn) && node.dependsOn.length > 0
+                    ? 'requires: ' + node.dependsOn.join(', ')
+                    : 'no upstream deps';
+
+                const classes = ['node-box'];
+                if (selectedNodeId === node.id) classes.push('selected');
+                else if (selectedDeps.has(node.id)) classes.push('related-dep');
+                else if (selectedChildren.has(node.id)) classes.push('related-child');
+
+                const div = document.createElement('div');
+                div.className = classes.join(' ');
+                div.dataset.nodeId = node.id;
+                div.onclick = () => selectNode(node.id);
+                div.innerHTML = `
+                  <div class="node-id">${escapeHtml(node.id)}</div>
+                  <div class="node-type">${escapeHtml(node.type || '')}</div>
+                  <div class="node-deps">${escapeHtml(deps)}</div>
+                  <div class="node-status status-${status}">${status} (attempt ${st.attempt ?? 1})</div>
+                `;
+                tierCol.appendChild(div);
+            });
+
+            container.appendChild(tierCol);
         });
+
+        requestAnimationFrame(() => drawDependencyEdges(rawNodes));
+    }
+
+    function drawDependencyEdges(rawNodes) {
+        const wrap = document.getElementById('dagCanvasWrap');
+        const svg = document.getElementById('dagSvg');
+        const container = document.getElementById('dagGraph');
+        if (!wrap || !svg || !container) return;
+
+        const width = Math.max(container.scrollWidth, wrap.clientWidth);
+        const height = Math.max(container.scrollHeight, wrap.clientHeight);
+        svg.setAttribute('width', String(width));
+        svg.setAttribute('height', String(height));
+        svg.style.width = width + 'px';
+        svg.style.height = height + 'px';
+
+        const boxById = new Map();
+        container.querySelectorAll('.node-box').forEach(el => {
+            boxById.set(el.dataset.nodeId, el);
+        });
+
+        const wrapRect = wrap.getBoundingClientRect();
+        const paths = [];
+
+        paths.push(`
+          <defs>
+            <marker id="arrowDefault" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+            </marker>
+            <marker id="arrowHighlight" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa" />
+            </marker>
+          </defs>
+        `);
+
+        for (const node of rawNodes) {
+            const deps = Array.isArray(node.dependsOn) ? node.dependsOn : [];
+            const targetEl = boxById.get(node.id);
+            if (!targetEl) continue;
+            const tRect = targetEl.getBoundingClientRect();
+            const x2 = tRect.left - wrapRect.left + wrap.scrollLeft;
+            const y2 = tRect.top - wrapRect.top + wrap.scrollTop + tRect.height / 2;
+
+            for (const depId of deps) {
+                const sourceEl = boxById.get(depId);
+                if (!sourceEl) continue;
+                const sRect = sourceEl.getBoundingClientRect();
+                const x1 = sRect.right - wrapRect.left + wrap.scrollLeft;
+                const y1 = sRect.top - wrapRect.top + wrap.scrollTop + sRect.height / 2;
+
+                const isHighlighted = selectedNodeId === node.id || selectedNodeId === depId;
+                const dx = Math.max(24, Math.abs(x2 - x1) * 0.45);
+                const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+                paths.push(
+                    `<path d="${d}" fill="none" stroke="${isHighlighted ? '#60a5fa' : '#64748b'}" ` +
+                    `stroke-width="${isHighlighted ? '2.4' : '1.6'}" ` +
+                    `marker-end="url(#${isHighlighted ? 'arrowHighlight' : 'arrowDefault'})" />`
+                );
+            }
+        }
+
+        svg.innerHTML = paths.join('');
     }
 
     function selectNode(nodeId) {
@@ -333,6 +608,14 @@
             .replaceAll('>', '&gt;')
             .replaceAll('"', '&quot;');
     }
+
+    window.addEventListener('resize', () => {
+        if (currentState) {
+            drawDependencyEdges(Array.isArray((currentState.graph || {}).nodes)
+                ? currentState.graph.nodes
+                : Object.values((currentState.graph || {}).nodesById || {}));
+        }
+    });
 
     document.getElementById('runSelect').addEventListener('change', (e) => loadRunState(e.target.value));
     loadRuns();

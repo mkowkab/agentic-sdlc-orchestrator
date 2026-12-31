@@ -56,6 +56,19 @@ public final class WorkflowPersistenceStore {
         }
     }
 
+    public WorkflowRun loadRunSnapshot(String runId) {
+        Objects.requireNonNull(runId, "runId must not be null");
+        Path snapshotFile = runDirectory(runId).resolve("run-state.json");
+        if (!Files.exists(snapshotFile)) {
+            throw new IllegalArgumentException("Run snapshot not found for runId: " + runId);
+        }
+        try {
+            return objectMapper.readValue(snapshotFile.toFile(), WorkflowRun.class);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to load run snapshot for " + runId, e);
+        }
+    }
+
     public Path appendAuditEvents(String runId, List<AuditEvent> events) {
         Objects.requireNonNull(runId, "runId must not be null");
         Objects.requireNonNull(events, "events must not be null");

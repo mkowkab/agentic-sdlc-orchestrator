@@ -1,6 +1,8 @@
 package com.orchestrator.shortener;
 
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -19,8 +21,8 @@ import java.util.function.Supplier;
 
 /**
  * URL Shortener domain service providing core link lifecycle operations,
- * click/referrer/daily analytics, and reliability guardrails (validation,
- * open-redirect protection, rate limiting, and bounded retries).
+ * click/referrer/daily analytics, and reliability guardrails (SSRF protection,
+ * atomic alias reservation via putIfAbsent, expiry updates, rate limiting, and retries).
  */
 public final class UrlShortenerService {
 
@@ -37,7 +39,7 @@ public final class UrlShortenerService {
     private final Map<String, Deque<Instant>> rateLimitWindows = new ConcurrentHashMap<>();
 
     public UrlShortenerService() {
-        this(Clock.systemUTC(), 120, Set.of("localhost", "127.0.0.1", "0.0.0.0"));
+        this(Clock.systemUTC(), 120, Set.of("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"));
     }
 
     public UrlShortenerService(Clock clock, int maxRequestsPerMinute, Set<String> blockedRedirectHosts) {
@@ -57,23 +59,38 @@ public final class UrlShortenerService {
         String normalized = uri.toString();
         Instant now = clock.instant();
 
-        if (customAlias == null || customAlias.isBlank()) {
+        boolean hasCustomAlias = customAlias != null && !customAlias.isBlank();
+        if (!hasCustomAlias) {
             String existingCode = codeByNormalizedUrl.get(normalized);
             if (existingCode != null) {
                 ShortLinkRecord existing = linksByCode.get(existingCode);
-                if (existing != null && !existing.isExpired(now)) {
+                boolean expiryMatchesOrUnset = expiresAt == null || Objects.equals(existing != null ? existing.expiresAt() : null, expiresAt);
+                if (existing != null && !existing.isExpired(now) && expiryMatchesOrUnset) {
                     return existing;
                 }
             }
         }
 
-        String code = resolveShortCode(customAlias);
-        ShortLinkRecord record = new ShortLinkRecord(code, normalized, now, expiresAt);
-        linksByCode.put(code, record);
-        if (customAlias == null || customAlias.isBlank()) {
-            codeByNormalizedUrl.put(normalized, code);
+        if (hasCustomAlias) {
+            String alias = validateCustomAlias(customAlias);
+            ShortLinkRecord candidate = new ShortLinkRecord(alias, normalized, now, expiresAt);
+            ShortLinkRecord existing = linksByCode.putIfAbsent(alias, candidate);
+            if (existing != null) {
+                throw new IllegalArgumentException("Custom alias already in use: " + alias);
+            }
+            return candidate;
         }
-        return record;
+
+        while (true) {
+            long id = sequence.getAndIncrement();
+            String code = encodeBase62(id, DEFAULT_CODE_LENGTH);
+            ShortLinkRecord candidate = new ShortLinkRecord(code, normalized, now, expiresAt);
+            ShortLinkRecord existing = linksByCode.putIfAbsent(code, candidate);
+            if (existing == null) {
+                codeByNormalizedUrl.put(normalized, code);
+                return candidate;
+            }
+        }
     }
 
     public String resolveRedirect(String code, String visitorId, String referrer) {
@@ -153,32 +170,113 @@ public final class UrlShortenerService {
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("URL must include a valid host");
         }
-        String normalizedHost = host.toLowerCase(Locale.ROOT);
-        if (blockedRedirectHosts.contains(normalizedHost)) {
-            throw new IllegalArgumentException("Blocked redirect target host: " + normalizedHost);
+        String normalizedHost = stripBrackets(host).toLowerCase(Locale.ROOT);
+        if (blockedRedirectHosts.contains(normalizedHost) || blockedRedirectHosts.contains(host.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("Blocked redirect target host: " + host);
+        }
+        if (isBlockedHostOrAddress(normalizedHost)) {
+            throw new IllegalArgumentException("Blocked internal/SSRF target host: " + host);
         }
         return uri;
     }
 
-    private String resolveShortCode(String customAlias) {
-        if (customAlias != null && !customAlias.isBlank()) {
-            String trimmed = customAlias.trim();
-            if (!trimmed.matches("[A-Za-z0-9_-]{3,32}")) {
-                throw new IllegalArgumentException("Custom alias must be 3-32 alphanumeric/dash/underscore characters");
-            }
-            if (linksByCode.containsKey(trimmed)) {
-                throw new IllegalArgumentException("Custom alias already in use: " + trimmed);
-            }
-            return trimmed;
+    private static String stripBrackets(String host) {
+        if (host.startsWith("[") && host.endsWith("]") && host.length() > 2) {
+            return host.substring(1, host.length() - 1);
         }
+        return host;
+    }
 
-        while (true) {
-            long id = sequence.getAndIncrement();
-            String candidate = encodeBase62(id, DEFAULT_CODE_LENGTH);
-            if (!linksByCode.containsKey(candidate)) {
-                return candidate;
+    private static boolean isBlockedHostOrAddress(String host) {
+        if ("localhost".equals(host) || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+            return true;
+        }
+        try {
+            InetAddress[] addresses = InetAddress.getAllByName(host);
+            for (InetAddress addr : addresses) {
+                if (isBlockedInetAddress(addr)) {
+                    return true;
+                }
+            }
+        } catch (UnknownHostException ignored) {
+            // If DNS cannot resolve, check literal IP bytes if applicable
+        }
+        return false;
+    }
+
+    private static boolean isBlockedInetAddress(InetAddress addr) {
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] bytes = addr.getAddress();
+        if (bytes != null && bytes.length == 4) {
+            int b0 = Byte.toUnsignedInt(bytes[0]);
+            int b1 = Byte.toUnsignedInt(bytes[1]);
+            // 0.0.0.0/8 (unspecified/current network)
+            if (b0 == 0) {
+                return true;
+            }
+            // 127.0.0.0/8 (loopback, including 127.0.0.2)
+            if (b0 == 127) {
+                return true;
+            }
+            // 10.0.0.0/8 (RFC1918 private)
+            if (b0 == 10) {
+                return true;
+            }
+            // 172.16.0.0/12 (RFC1918 private)
+            if (b0 == 172 && b1 >= 16 && b1 <= 31) {
+                return true;
+            }
+            // 192.168.0.0/16 (RFC1918 private)
+            if (b0 == 192 && b1 == 168) {
+                return true;
+            }
+            // 169.254.0.0/16 (link-local / cloud metadata e.g. 169.254.169.254)
+            if (b0 == 169 && b1 == 254) {
+                return true;
+            }
+            // 100.64.0.0/10 (CGNAT)
+            if (b0 == 100 && b1 >= 64 && b1 <= 127) {
+                return true;
             }
         }
+        if (bytes != null && bytes.length == 16) {
+            int b0 = Byte.toUnsignedInt(bytes[0]);
+            int b1 = Byte.toUnsignedInt(bytes[1]);
+            // IPv6 loopback ::1 (first 15 bytes 0, last byte 1)
+            boolean allZeroPrefix = true;
+            for (int i = 0; i < 15; i++) {
+                if (bytes[i] != 0) {
+                    allZeroPrefix = false;
+                    break;
+                }
+            }
+            if (allZeroPrefix && (bytes[15] == 0 || bytes[15] == 1)) {
+                return true;
+            }
+            // IPv6 unique local fc00::/7
+            if ((b0 & 0xFE) == 0xFC) {
+                return true;
+            }
+            // IPv6 link-local fe80::/10
+            if (b0 == 0xFE && (b1 & 0xC0) == 0x80) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String validateCustomAlias(String customAlias) {
+        String trimmed = customAlias.trim();
+        if (!trimmed.matches("[A-Za-z0-9_-]{3,32}")) {
+            throw new IllegalArgumentException("Custom alias must be 3-32 alphanumeric/dash/underscore characters");
+        }
+        return trimmed;
     }
 
     private void enforceRateLimit(String clientKey) {
